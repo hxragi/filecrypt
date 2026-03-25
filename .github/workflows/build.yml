@@ -1,0 +1,108 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_suffix: linux
+          - os: windows-latest
+            artifact_suffix: windows
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set short SHA
+        id: vars
+        shell: bash
+        run: echo "short_sha=${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release --bin filecrypt
+
+      - name: Package Linux binary
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p package
+          cp target/release/filecrypt package/
+          cd package
+          zip ../filecrypt-${{ steps.vars.outputs.short_sha }}-${{ matrix.artifact_suffix }}.zip filecrypt
+
+      - name: Package Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          Copy-Item "target/release/filecrypt.exe" "package/filecrypt.exe"
+          Compress-Archive -Path "package/filecrypt.exe" -DestinationPath "filecrypt-${{ steps.vars.outputs.short_sha }}-${{ matrix.artifact_suffix }}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: filecrypt-${{ steps.vars.outputs.short_sha }}-${{ matrix.artifact_suffix }}
+          path: filecrypt-${{ steps.vars.outputs.short_sha }}-${{ matrix.artifact_suffix }}.zip
+
+  release:
+    name: Create Release
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set short SHA
+        id: vars
+        run: echo "short_sha=${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Fetch tags
+        run: git fetch --tags
+
+      - name: Create and push tag if needed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git rev-parse "refs/tags/release-${{ steps.vars.outputs.short_sha }}" >/dev/null 2>&1; then
+            echo "Tag release-${{ steps.vars.outputs.short_sha }} already exists"
+          else
+            git tag "release-${{ steps.vars.outputs.short_sha }}"
+            git push origin "release-${{ steps.vars.outputs.short_sha }}"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: release-${{ steps.vars.outputs.short_sha }}
+          name: Release ${{ steps.vars.outputs.short_sha }}
+          files: artifacts/**/*.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
